@@ -50,11 +50,14 @@
 | avatar_url | String | NULLABLE | 头像 URL |
 | site_role | Enum(admin, user) | NOT NULL, DEFAULT 'user' | 站点角色 |
 | is_banned | Boolean | NOT NULL, DEFAULT false | 是否被封禁 |
+| is_muted | Boolean | NOT NULL, DEFAULT false | 是否被禁言 |
+| muted_until | Timestamp | NULLABLE | 禁言到期时间（NULL=永久） |
+| report_count | Integer | NOT NULL, DEFAULT 0 | 未处理的举报计数 |
 | created_at | Timestamp | NOT NULL, DEFAULT now() | 创建时间 |
 | updated_at | Timestamp | NOT NULL, DEFAULT now() | 更新时间 |
 
 **站点角色说明：**
-- `admin`：站点管理员，可解散任意房间、封禁用户
+- `admin`：站点管理员，可解散任意房间、封禁用户、处理举报、禁言/解禁用户
 - `user`：普通聊天用户
 
 ### 3.2 rooms — 聊天房间
@@ -104,10 +107,47 @@
 | 踢出 member | ✅ | ✅ | ❌ | ✅ |
 | 踢出 co_host | ✅ | ❌ | ❌ | ✅ |
 | 踢出 owner | ❌ | ❌ | ❌ | ❌ |
+| 举报用户 | ✅ | ✅ | ❌ | ✅ |
 | 聊天/加入/离开 | ✅ | ✅ | ✅ | ✅ |
 | 封禁用户 | ❌ | ❌ | ❌ | ✅ |
+| 禁言/解禁用户 | ❌ | ❌ | ❌ | ✅ |
+| 处理举报 | ❌ | ❌ | ❌ | ✅ |
 
-### 3.4 messages — 文字消息
+### 3.4 reports — 举报记录
+
+| 字段 | 类型 | 约束 | 说明 |
+|------|------|------|------|
+| id | UUID | PK | 举报唯一标识 |
+| room_id | UUID | FK → rooms.id | 举报发生的房间 |
+| reporter_id | UUID | FK → users.id | 举报者（owner/co_host） |
+| target_user_id | UUID | FK → users.id | 被举报用户 |
+| reason | VARCHAR(32) | NOT NULL | 举报原因枚举 |
+| detail | Text | NULLABLE | 补充说明 |
+| created_at | Timestamp | NOT NULL, DEFAULT now() | 举报时间 |
+
+**举报原因枚举 (`reason`)**：
+- `spam`：刷屏/垃圾信息
+- `harassment`：骚扰/人身攻击
+- `inappropriate`：不当言论/内容
+- `other`：其他
+
+**唯一约束**: 无（同一用户可被多次举报）
+
+**索引**:
+- `idx_reports_target_user` ON (target_user_id) — 按被举报用户查询
+- `idx_reports_target_pending` ON (target_user_id) WHERE status = 'pending' — 查询待处理举报
+
+### 3.5 users 表新增字段
+
+在现有 users 表基础上新增：
+
+| 字段 | 类型 | 约束 | 说明 |
+|------|------|------|------|
+| is_muted | Boolean | NOT NULL, DEFAULT false | 是否被禁言 |
+| muted_until | Timestamp | NULLABLE | 禁言到期时间（NULL 表示永久） |
+| report_count | Integer | NOT NULL, DEFAULT 0 | 未处理的举报计数（冗余，加速查询） |
+
+### 3.6 messages — 文字消息
 
 | 字段 | 类型 | 约束 | 说明 |
 |------|------|------|------|
@@ -118,13 +158,16 @@
 | message_type | Enum(text, system) | NOT NULL, DEFAULT 'text' | 消息类型 |
 | created_at | Timestamp | NOT NULL, DEFAULT now() | 发送时间 |
 
-### 3.5 ER 关系
+### 3.7 ER 关系
 
 ```
 users 1──N room_participants N──1 rooms
 users 1──N messages
+users 1──N reports (as reporter)
+users 1──N reports (as target)
 rooms 1──N messages
 rooms 1──N room_participants
+rooms 1──N reports
 ```
 
 ---
@@ -142,6 +185,27 @@ rooms 1──N room_participants
 | POST | /users | 注册/登录 | `{ username }` | `{ user, token }` | 无 |
 | GET | /users/:id | 获取用户信息 | — | `{ user }` | 需要 |
 | POST | /users/:id/ban | 封禁用户 | — | 204 | site admin |
+| POST | /users/:id/mute | 禁言用户 | `{ duration_minutes? }` | 204 | site admin |
+| POST | /users/:id/unmute | 解除禁言 | — | 204 | site admin |
+
+#### 举报
+
+| 方法 | 路径 | 说明 | 请求体 | 响应 | 认证 | 权限 |
+|------|------|------|--------|------|------|------|
+| POST | /rooms/:id/report | 举报房间内用户 | `{ target_user_id, reason, detail? }` | `{ report }` | 需要 | owner/co_host |
+| GET | /admin/reports | 查询举报列表（分页） | query: `page`, `per_page`, `status` | `{ reports[], total, page, per_page }` | 需要 | site admin |
+| POST | /admin/reports/:id/review | 处理举报 | `{ action: "dismiss" \| "mute" \| "ban" }` | 204 | 需要 | site admin |
+
+#### 站点管理
+
+| 方法 | 路径 | 说明 | 请求体 | 响应 | 认证 | 权限 |
+|------|------|------|--------|------|------|------|
+| GET | /admin/stats | 系统统计概览 | — | `{ stats }` | 需要 | site admin |
+| GET | /admin/users | 用户列表（分页） | query: `page`, `per_page`, `search`, `role`, `banned`, `muted` | `{ users[], total, page, per_page }` | 需要 | site admin |
+| POST | /users/:id/unban | 解封用户 | — | 204 | 需要 | site admin |
+| GET | /admin/rooms | 房间列表（分页） | query: `page`, `per_page`, `active_only` | `{ rooms[], total, page, per_page }` | 需要 | site admin |
+| GET | /admin/rooms/:id | 房间详情 | — | `{ room, participants[], message_count }` | 需要 | site admin |
+| DELETE | /admin/rooms/:id | 强制解散房间 | — | 204 | 需要 | site admin |
 
 #### 房间
 
@@ -186,6 +250,7 @@ rooms 1──N room_participants
 | `chat_message` | 发送文字消息 | `{ room_id, content }` |
 | `update_role` | 修改成员角色 | `{ room_id, target_user_id, new_role }` |
 | `kick_user` | 踢出成员 | `{ room_id, target_user_id }` |
+| `report_user` | 举报用户 | `{ room_id, target_user_id, reason, detail? }` |
 
 #### 服务端 → 客户端
 
@@ -203,6 +268,8 @@ rooms 1──N room_participants
 | `role_changed` | 角色变更 | `{ room_id, user_id, old_role, new_role }` |
 | `room_dissolved` | 房间解散 | `{ room_id }` |
 | `owner_transferred` | 所有权转让 | `{ room_id, old_owner_id, new_owner_id }` |
+| `user_muted` | 用户被禁言 | `{ room_id, user_id, muted_until? }` |
+| `user_reported` | 用户被举报 | `{ room_id, target_user_id, reporter_id, reason }` |
 | `error` | 错误 | `{ code, message }` |
 
 ---
@@ -277,7 +344,14 @@ chat-client/
 │   ├── routes/
 │   │   ├── __root.tsx           # TanStack Router 根布局
 │   │   ├── index.tsx            # 首页/大厅
-│   │   └── room.$roomId.tsx    # 房间页（动态路由）
+│   │   ├── room.$roomId.tsx    # 房间页（动态路由）
+│   │   └── admin/
+│   │       ├── __root.tsx      # 管理后台布局（权限守卫 + 侧边栏）
+│   │       ├── index.tsx       # 重定向到 /admin/stats
+│   │       ├── users.tsx       # 用户管理页
+│   │       ├── rooms.tsx       # 房间监控页
+│   │       ├── reports.tsx     # 举报管理页
+│   │       └── stats.tsx       # 系统概览页
 │   ├── stores/
 │   │   ├── user-store.ts        # 用户状态 (Zustand)
 │   │   ├── room-store.ts        # 房间状态 (Zustand)
@@ -297,7 +371,13 @@ chat-client/
 │   │   ├── UserAvatar.tsx       # 用户头像
 │   │   ├── RoleBadge.tsx        # 角色徽章（owner/co_host/member）
 │   │   ├── ParticipantList.tsx  # 参与者列表（含角色和操作菜单）
-│   │   └── RoomHeader.tsx       # 房间头部（房间名+解散按钮）
+│   │   ├── RoomHeader.tsx       # 房间头部（房间名+解散按钮）
+│   │   └── admin/
+│   │       ├── AdminSidebar.tsx # 管理后台侧边栏导航
+│   │       ├── UserTable.tsx    # 用户表格（搜索、筛选、操作）
+│   │       ├── RoomTable.tsx    # 房间表格（状态、参与者数、操作）
+│   │       ├── ReportTable.tsx  # 举报表格（筛选、处理操作）
+│   │       └── StatsCards.tsx   # 统计卡片（关键指标概览）
 │   ├── pages/
 │   │   ├── LobbyPage.tsx        # 大厅（创建/加入房间）
 │   │   └── RoomPage.tsx         # 房间（音视频+聊天）
@@ -328,8 +408,21 @@ LobbyPage (/)                      RoomPage (/room/$roomId)
 │                     │     │  └──────────┘ └──────────┘  │
 │  [+ 创建房间]       │     │  ┌──────────┐               │
 │                     │     │  │ChatPanel │               │
-│  [Admin: 管理面板]   │     │  └──────────┘               │
+│  [Admin: 管理后台]   │     │  └──────────┘               │
 └─────────────────────┘     └──────────────────────────────┘
+
+AdminPage (/admin) — 仅 site_role=admin 可见
+┌────────────────────────────────────────────────────────┐
+│  ┌──────────┐ ┌────────────────────────────────────┐  │
+│  │ 侧边栏    │ │  内容区域                           │  │
+│  │          │ │                                    │  │
+│  │ 系统概览  │ │  /admin/stats → StatsCards         │  │
+│  │ 用户管理  │ │  /admin/users  → UserTable         │  │
+│  │ 房间监控  │ │  /admin/rooms  → RoomTable         │  │
+│  │ 举报管理  │ │  /admin/reports → ReportTable      │  │
+│  │          │ │                                    │  │
+│  └──────────┘ └────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────┘
 ```
 
 ### 6.3 核心 Hook 设计
@@ -379,13 +472,15 @@ interface RoomPermissions {
   canTransferOwnership: boolean  // owner
   canManageCoHosts: boolean      // owner
   canKickMembers: boolean        // owner 或 co_host
-  canChat: boolean               // 所有角色
+  canReportUser: boolean         // owner 或 co_host
+  canChat: boolean               // 所有角色（禁言用户除外）
   canJoinLeave: boolean          // 所有角色
 }
 
 function getPermissions(
   participantRole: ParticipantRole,
-  siteRole: SiteRole
+  siteRole: SiteRole,
+  isMuted?: boolean
 ): RoomPermissions
 ```
 
@@ -403,15 +498,17 @@ chat-server/
 │   ├── config.rs                # 配置（环境变量）
 │   ├── models/
 │   │   ├── mod.rs
-│   │   ├── user.rs              # User 模型 + SiteRole 枚举
+│   │   ├── user.rs              # User 模型 + SiteRole 枚举（含 is_muted, muted_until, report_count）
 │   │   ├── room.rs              # Room 模型（含 is_active）
 │   │   ├── participant.rs       # Participant 模型 + Role 枚举（owner/co_host/member）
-│   │   └── message.rs           # Message 模型
+│   │   ├── message.rs           # Message 模型
+│   │   └── report.rs            # Report 模型 + Reason 枚举
 │   ├── handlers/
 │   │   ├── mod.rs
-│   │   ├── user.rs              # 用户相关 handler（含 ban_user）
-│   │   ├── room.rs              # 房间相关 handler（含角色管理、自动晋升）
-│   │   └── message.rs           # 消息相关 handler
+│   │   ├── user.rs              # 用户相关 handler（含 ban_user, mute_user, unmute_user）
+│   │   ├── room.rs              # 房间相关 handler（含角色管理、自动晋升、举报）
+│   │   ├── message.rs           # 消息相关 handler（含禁言校验）
+│   │   └── admin.rs             # 管理员 handler（用户列表、房间列表、举报管理、系统统计）
 │   ├── ws/
 │   │   ├── mod.rs
 │   │   ├── session.rs           # WebSocket 会话（含认证、角色处理）
@@ -423,6 +520,8 @@ chat-server/
 └── migrations/
     ├── 001_init.sql
     └── 002_add_role_system.sql  # 角色系统迁移
+    └── 003_add_reports_and_mute.sql  # 举报和禁言系统迁移
+    └── 004_add_report_status.sql     # 举报状态和处理记录迁移
 ```
 
 ### 7.2 AppState 设计
@@ -512,6 +611,25 @@ CREATE UNIQUE INDEX idx_room_active_owner
 CREATE INDEX idx_room_participants_role_joined
   ON room_participants (room_id, role, joined_at)
   WHERE left_at IS NULL;
+
+-- 003_add_reports_and_mute.sql
+ALTER TABLE users ADD COLUMN is_muted BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE users ADD COLUMN muted_until TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN report_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE reports (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    room_id       UUID NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    reporter_id   UUID NOT NULL REFERENCES users(id),
+    target_user_id UUID NOT NULL REFERENCES users(id),
+    reason        VARCHAR(32) NOT NULL CHECK (reason IN ('spam', 'harassment', 'inappropriate', 'other')),
+    detail        TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (room_id, reporter_id, target_user_id)
+);
+
+CREATE INDEX idx_reports_target_user ON reports(target_user_id);
+CREATE INDEX idx_reports_target_pending ON reports(target_user_id) WHERE detail IS NOT NULL;
 ```
 
 ---
@@ -527,6 +645,11 @@ CREATE INDEX idx_room_participants_role_joined
 | `SERVER_ADDR` | 监听地址 | `0.0.0.0:3000` |
 | `RUST_LOG` | 日志级别 | `info` |
 | `STUN_URL` | STUN 服务器地址 | `stun:stun.l.google.com:19302` |
+| `REPORT_MUTE_THRESHOLD` | 触发自动禁言的举报次数 | 3 |
+| `REPORT_MUTE_DURATION_MINUTES` | 自动禁言时长（分钟） | 30 |
+| `RATE_LIMIT_REGISTER_PER_MINUTE` | 注册限流（每IP每分钟） | 5 |
+| `RATE_LIMIT_MESSAGE_PER_SECOND` | 消息频率限制（每用户每房间每秒） | 3 |
+| `MAX_MESSAGE_LENGTH` | 消息最大长度 | 2000 |
 
 ### 前端
 
@@ -550,3 +673,364 @@ CREATE INDEX idx_room_participants_role_joined
 | 日志 | 后端使用 `tracing`，结构化日志 |
 | 角色一致性 | Hub 内存角色与数据库角色可能短暂不一致，以数据库为准；join_room 时从 DB 读取权威角色 |
 | 并发安全 | 自动晋升使用数据库事务 + SELECT FOR UPDATE 保证串行化 |
+
+---
+
+## 10. 反滥用策略
+
+### 10.1 注册防滥用
+
+| 策略 | 说明 | 实现 |
+|------|------|------|
+| 用户名校验 | 2-32 字符，仅允许字母、数字、下划线、中文；禁止敏感词 | 后端 `create_user` 校验 |
+| 注册限流 | 同一 IP 每分钟最多 5 次注册请求 | 后端内存限流计数器（`tokio::sync::Mutex<HashMap<IpAddr, RateLimitInfo>>`） |
+| 重复检测 | 相同用户名直接返回已有用户（当前行为），不重复创建 | 已实现 |
+| 封禁用户拒绝 | `is_banned = true` 的用户禁止登录/加入房间 | `create_user` 返回用户时检查 `is_banned`，`join_room` 拒绝封禁用户 |
+
+### 10.2 举报机制
+
+**流程：**
+```
+房间管理员(owner/co_host)发现不当言论
+    │
+    ├── 1. 即时处理：踢出用户 (kick)
+    │
+    └── 2. 举报处理：提交举报 (report)
+            │
+            ▼
+        reports 表新增记录
+        被举报用户 report_count + 1
+            │
+            ├── report_count < REPORT_THRESHOLD (默认 3)
+            │       → 记录举报，等待管理员处理
+            │
+            └── report_count >= REPORT_THRESHOLD
+                    → 自动禁言（is_muted = true, muted_until = now() + 30min）
+                    → 广播 user_muted 信令
+                    → 管理员后续可审核并决定：解禁 / 延长禁言 / 封禁
+```
+
+**自动禁言阈值：**
+- 环境变量 `REPORT_MUTE_THRESHOLD`：触发自动禁言的举报次数，默认 3
+- 环境变量 `REPORT_MUTE_DURATION_MINUTES`：自动禁言时长（分钟），默认 30
+- 管理员可通过 `/admin/reports/:id/review` 接口手动调整
+
+**举报约束：**
+- 同一房间同一举报者对同一用户只能举报一次（`UNIQUE (room_id, reporter_id, target_user_id)`）
+- 举报者必须是该房间的 owner 或 co_host
+- 不能举报自己
+- 不能举报房间 owner（owner 不当行为由站点管理员处理）
+
+### 10.3 禁言机制
+
+**禁言规则：**
+- 被禁言用户（`is_muted = true`）无法发送 `chat_message`
+- 禁言有到期时间 `muted_until`：到期后自动解除（WebSocket 连接时检查，或下次发消息时检查）
+- 管理员可手动禁言/解禁：`POST /users/:id/mute`、`POST /users/:id/unmute`
+- 自动禁言由举报阈值触发
+
+**禁言与封禁的区别：**
+- 禁言（mute）：可进入房间、可收听/观看、不可发送消息，到期自动解除
+- 封禁（ban）：不可登录、不可加入任何房间，需管理员手动解除
+
+### 10.4 消息发送前校验
+
+`chat_message` 信令处理流程：
+1. 检查用户是否在房间内（Hub 验证）
+2. 检查 `is_muted` 字段（DB 查询或 Hub 缓存）→ 若禁言返回 `error { code: "USER_MUTED", message: "You are muted" }`
+3. 检查 `is_banned` 字段 → 若封禁返回 `error { code: "USER_BANNED", message: "You are banned" }`
+4. 消息内容长度限制：最大 2000 字符
+5. 消息频率限制：每用户每房间每秒最多 3 条消息（Hub 内存计数器）
+
+### 10.5 配置项
+
+| 环境变量 | 说明 | 默认值 |
+|------|------|--------|
+| `REPORT_MUTE_THRESHOLD` | 触发自动禁言的举报次数 | 3 |
+| `REPORT_MUTE_DURATION_MINUTES` | 自动禁言时长（分钟） | 30 |
+| `RATE_LIMIT_REGISTER_PER_MINUTE` | 注册限流（每IP每分钟） | 5 |
+| `RATE_LIMIT_MESSAGE_PER_SECOND` | 消息频率限制（每用户每房间每秒） | 3 |
+| `MAX_MESSAGE_LENGTH` | 消息最大长度 | 2000 |
+
+---
+
+## 11. 站点管理后台
+
+### 11.1 概述
+
+为站点管理员（`site_role = admin`）提供专用后台管理界面，包含用户管理、房间监控、举报处理和系统负载概览四个核心模块。管理后台作为前端应用的一部分，通过路由 `/admin` 访问，所有管理 API 均需 `site_role = admin` 认证。
+
+### 11.2 管理 API
+
+#### 用户管理
+
+| 方法 | 路径 | 说明 | 请求体 | 响应 | 认证 | 权限 |
+|------|------|------|--------|------|------|------|
+| GET | /admin/users | 用户列表（分页） | query: `page`, `per_page`, `search`, `role`, `banned`, `muted` | `{ users[], total, page, per_page }` | 需要 | site admin |
+| POST | /users/:id/ban | 封禁用户 | — | 204 | 需要 | site admin |
+| POST | /users/:id/unban | 解封用户 | — | 204 | 需要 | site admin |
+| POST | /users/:id/mute | 禁言用户 | `{ duration_minutes? }` | 204 | 需要 | site admin |
+| POST | /users/:id/unmute | 解除禁言 | — | 204 | 需要 | site admin |
+
+**用户列表查询参数：**
+- `page`：页码，默认 1
+- `per_page`：每页数量，默认 20，最大 100
+- `search`：按用户名模糊搜索
+- `role`：按站点角色过滤（`admin` / `user`）
+- `banned`：按封禁状态过滤（`true` / `false`）
+- `muted`：按禁言状态过滤（`true` / `false`）
+
+**用户列表响应字段：**
+```json
+{
+  "users": [
+    {
+      "id": "uuid",
+      "username": "string",
+      "site_role": "admin|user",
+      "is_banned": false,
+      "is_muted": false,
+      "muted_until": null,
+      "report_count": 0,
+      "created_at": "timestamp"
+    }
+  ],
+  "total": 100,
+  "page": 1,
+  "per_page": 20
+}
+```
+
+#### 房间监控
+
+| 方法 | 路径 | 说明 | 请求体 | 响应 | 认证 | 权限 |
+|------|------|------|--------|------|------|------|
+| GET | /admin/rooms | 房间列表（分页） | query: `page`, `per_page`, `active_only` | `{ rooms[], total, page, per_page }` | 需要 | site admin |
+| GET | /admin/rooms/:id | 房间详情（含参与者） | — | `{ room, participants[], message_count }` | 需要 | site admin |
+| DELETE | /admin/rooms/:id | 强制解散房间 | — | 204 | 需要 | site admin |
+
+**房间列表响应字段：**
+```json
+{
+  "rooms": [
+    {
+      "id": "uuid",
+      "name": "string",
+      "max_participants": 8,
+      "created_by": "uuid",
+      "is_active": true,
+      "participant_count": 3,
+      "created_at": "timestamp"
+    }
+  ],
+  "total": 50,
+  "page": 1,
+  "per_page": 20
+}
+```
+
+**房间详情响应字段：**
+```json
+{
+  "room": { "id", "name", "max_participants", "is_active", "created_by", "created_at" },
+  "participants": [
+    { "user_id", "username", "role", "joined_at" }
+  ],
+  "message_count": 128
+}
+```
+
+#### 举报管理
+
+| 方法 | 路径 | 说明 | 请求体 | 响应 | 认证 | 权限 |
+|------|------|------|--------|------|------|------|
+| GET | /admin/reports | 举报列表（分页） | query: `page`, `per_page`, `status` | `{ reports[], total, page, per_page }` | 需要 | site admin |
+| POST | /admin/reports/:id/review | 处理举报 | `{ action: "dismiss" \| "mute" \| "ban" }` | 204 | 需要 | site admin |
+
+**举报列表查询参数：**
+- `page`：页码，默认 1
+- `per_page`：每页数量，默认 20
+- `status`：按状态过滤（`pending` / `reviewed`），默认 `pending`
+
+**举报列表响应字段：**
+```json
+{
+  "reports": [
+    {
+      "id": "uuid",
+      "room_id": "uuid",
+      "room_name": "string",
+      "reporter_id": "uuid",
+      "reporter_name": "string",
+      "target_user_id": "uuid",
+      "target_user_name": "string",
+      "reason": "spam|harassment|inappropriate|other",
+      "detail": "string|null",
+      "status": "pending|reviewed",
+      "review_action": "dismiss|mute|ban|null",
+      "reviewed_at": "timestamp|null",
+      "created_at": "timestamp"
+    }
+  ],
+  "total": 10,
+  "page": 1,
+  "per_page": 20
+}
+```
+
+**举报处理动作：**
+- `dismiss`：驳回举报，将 report_count - 1（如果不为 0）
+- `mute`：禁言被举报用户 60 分钟（可配置），标记举报为已处理
+- `ban`：封禁被举报用户，标记举报为已处理
+
+#### 系统负载
+
+| 方法 | 路径 | 说明 | 响应 | 认证 | 权限 |
+|------|------|------|------|------|------|
+| GET | /admin/stats | 系统统计概览 | `{ stats }` | 需要 | site admin |
+
+**系统统计响应字段：**
+```json
+{
+  "stats": {
+    "total_users": 150,
+    "active_users_today": 42,
+    "total_rooms": 30,
+    "active_rooms": 8,
+    "total_active_connections": 25,
+    "pending_reports": 3,
+    "banned_users": 2,
+    "muted_users": 1
+  }
+}
+```
+
+- `total_users`：注册用户总数（DB 查询）
+- `active_users_today`：今日活跃用户数（DB 查询，今日有参与记录的用户）
+- `total_rooms`：房间总数（DB 查询）
+- `active_rooms`：活跃房间数（DB 查询 is_active=true）
+- `total_active_connections`：当前 WebSocket 连接数（Hub 内存统计）
+- `pending_reports`：待处理举报数（DB 查询）
+- `banned_users`：被封禁用户数（DB 查询）
+- `muted_users`：被禁言用户数（DB 查询）
+
+### 11.3 数据模型变更
+
+#### reports 表新增字段
+
+| 字段 | 类型 | 约束 | 说明 |
+|------|------|------|------|
+| status | VARCHAR(16) | NOT NULL, DEFAULT 'pending' | 举报状态（pending / reviewed） |
+| review_action | VARCHAR(16) | NULLABLE | 处理动作（dismiss / mute / ban） |
+| reviewed_at | Timestamp | NULLABLE | 处理时间 |
+| reviewed_by | UUID | FK → users.id, NULLABLE | 处理管理员 |
+
+**迁移 SQL：**
+```sql
+-- 004_add_report_status.sql
+ALTER TABLE reports ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'pending'
+  CHECK (status IN ('pending', 'reviewed'));
+ALTER TABLE reports ADD COLUMN review_action VARCHAR(16)
+  CHECK (review_action IS NULL OR review_action IN ('dismiss', 'mute', 'ban'));
+ALTER TABLE reports ADD COLUMN reviewed_at TIMESTAMPTZ;
+ALTER TABLE reports ADD COLUMN reviewed_by UUID REFERENCES users(id);
+
+CREATE INDEX idx_reports_status ON reports(status);
+```
+
+### 11.4 前端管理后台
+
+#### 路由
+
+| 路由 | 组件 | 说明 |
+|------|------|------|
+| `/admin` | `AdminLayout` | 管理后台布局（侧边栏导航） |
+| `/admin/users` | `AdminUsers` | 用户管理页 |
+| `/admin/rooms` | `AdminRooms` | 房间监控页 |
+| `/admin/reports` | `AdminReports` | 举报管理页 |
+| `/admin/stats` | `AdminStats` | 系统概览页 |
+
+#### 目录结构
+
+```
+chat-client/src/
+├── routes/
+│   ├── admin/
+│   │   ├── __root.tsx          # AdminLayout（侧边栏 + 权限守卫）
+│   │   ├── index.tsx           # 重定向到 /admin/stats
+│   │   ├── users.tsx           # 用户管理页
+│   │   ├── rooms.tsx           # 房间监控页
+│   │   ├── reports.tsx         # 举报管理页
+│   │   └── stats.tsx           # 系统概览页
+│   └── ...
+├── components/
+│   ├── admin/
+│   │   ├── AdminSidebar.tsx    # 侧边栏导航
+│   │   ├── UserTable.tsx       # 用户表格（搜索、筛选、操作）
+│   │   ├── RoomTable.tsx       # 房间表格（状态、参与者数、操作）
+│   │   ├── ReportTable.tsx     # 举报表格（筛选、处理操作）
+│   │   └── StatsCards.tsx      # 统计卡片（关键指标概览）
+│   └── ...
+└── lib/
+    └── api.ts                  # 新增 admin API 方法
+```
+
+#### 页面设计
+
+**系统概览页 (`/admin/stats`)**：
+- 4 张统计卡片：总用户 / 活跃房间 / 当前连接 / 待处理举报
+- 辅助指标：封禁用户数、禁言用户数、今日活跃用户
+- 数据每 30 秒自动刷新（TanStack Query refetchInterval）
+
+**用户管理页 (`/admin/users`)**：
+- 搜索栏：按用户名搜索
+- 筛选：站点角色（admin/user）、封禁状态、禁言状态
+- 表格列：用户名、站点角色、封禁状态、禁言状态、禁言到期时间、举报次数、注册时间
+- 操作：封禁/解封、禁言/解禁
+- 分页：每页 20 条
+
+**房间监控页 (`/admin/rooms`)**：
+- 筛选：仅显示活跃房间
+- 表格列：房间名、创建者、最大人数、当前人数、状态（活跃/已解散）、创建时间
+- 操作：查看详情（弹窗显示参与者列表 + 消息数量）、强制解散
+- 分页：每页 20 条
+
+**举报管理页 (`/admin/reports`)**：
+- 筛选：举报状态（待处理/已处理）
+- 表格列：被举报用户、举报者、房间、举报原因、举报时间、状态、处理动作
+- 操作：驳回、禁言（60 分钟）、封禁
+- 分页：每页 20 条
+
+#### 权限守卫
+
+- `AdminLayout` 组件检查 `user.siteRole === 'admin'`，非管理员重定向到大厅页 `/`
+- 所有 `/admin/*` 路由共享此守卫
+- 大厅页显示「管理后台」入口按钮（仅 `site_role = admin` 可见）
+
+### 11.5 Hub 统计接口
+
+为支持 `/admin/stats` 的 `total_active_connections` 指标，Hub 需新增方法：
+
+```rust
+impl Hub {
+    /// 返回所有房间的在线连接总数
+    pub fn total_connections(&self) -> usize {
+        self.rooms.values().map(|r| r.participants.len()).sum()
+    }
+
+    /// 返回所有活跃房间的基本信息
+    pub fn active_rooms_info(&self) -> Vec<(Uuid, usize)> {
+        self.rooms.iter()
+            .map(|(id, room)| (*id, room.participants.len()))
+            .collect()
+    }
+}
+```
+
+### 11.6 设计原则
+
+1. **只读优先**：管理后台以数据查看为主，写操作（封禁/解禁/解散）需二次确认
+2. **最小权限**：所有管理 API 严格校验 `site_role = admin`，前端仅做 UI 层隐藏
+3. **实时性**：统计页使用 TanStack Query 轮询刷新（30s），房间参与者数来自 Hub 内存
+4. **审计追踪**：举报处理记录 `reviewed_by` 和 `reviewed_at`，便于追溯
+5. **渐进增强**：管理后台为独立路由模块，不影响主聊天流程的加载性能
